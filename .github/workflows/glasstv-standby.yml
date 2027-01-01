@@ -1,0 +1,1243 @@
+name: Build GlassTV v2 APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate GlassTV v2 Source
+        run: |
+          mkdir -p app/src/com/custom/glasstv2 app/res/values app/res/drawable
+
+          cat << 'EOF' > app/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.custom.glasstv2" android:versionCode="3" android:versionName="2.1">
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.READ_TV_LISTINGS" />
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <application android:label="GlassTV v2" android:icon="@drawable/banner" android:banner="@drawable/banner"
+                  android:theme="@style/GlassTheme" android:usesCleartextTraffic="true"
+                  android:requestLegacyExternalStorage="true" android:hardwareAccelerated="true">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTask" android:stateNotNeeded="true" android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="GlassTheme" parent="android:Theme.NoTitleBar.Fullscreen">
+                  <item name="android:windowBackground">#07090F</item>
+                  <item name="android:colorBackground">#07090F</item>
+              </style>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/res/drawable/banner.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:angle="135" android:startColor="#1E293B" android:endColor="#090D16" />
+              <corners android:radius="16dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/com/custom/glasstv2/MainActivity.java
+          package com.custom.glasstv2;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.text.TextUtils;
+          import android.util.DisplayMetrics;
+          import android.util.LruCache;
+          import android.util.TypedValue;
+          import android.view.*;
+          import android.view.animation.DecelerateInterpolator;
+          import android.view.animation.LinearInterpolator;
+          import android.view.animation.OvershootInterpolator;
+          import android.widget.*;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.*;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          public class MainActivity extends Activity {
+              private static final String BASE = "/sdcard/TVLauncher";
+              private static final String ICONS = BASE + "/icons";
+              private static final String SHOWS = BASE + "/shows";
+              private static final String WALLS = BASE + "/wallpapers";
+              private static final String STANDBY = BASE + "/standby";
+              private static final String SHOWS_JSON = BASE + "/shows.json";
+              private static final String STANDBY_JSON = BASE + "/standby.json";
+              private static final long IDLE_MS = 45000L;
+              private static final String[] CATS = {"All", "Anime", "Movies", "Games", "Scenery"};
+
+              private FrameLayout root, drawerOverlay, standbyOverlay;
+              private ImageView bgBack, bgFront, standbyBg;
+              private TextureView standbyTexture;
+              private TextView heroBadge, heroTitle, heroSub, showsLbl, toastView, standbyTitle, standbyCat, standbyHint;
+              private LinearLayout showsRow, dockRow;
+
+              private float d;
+              private int sw, sh, lastIdx = 0, wallIdx = 0, standbyIdx = 0, standbyCatIdx = 0;
+              private String bgKey = "";
+              private AppItem hoveredApp;
+              private StandbyItem activeStandbyItem;
+              private boolean standbyActive = false, standbyMuted = true, ignoreKeyUp = false;
+              private Surface standbySurface;
+              private MediaPlayer mp;
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final ExecutorService io = Executors.newFixedThreadPool(4);
+              private LruCache<String, Bitmap> cache;
+
+              private final List<AppItem> dockApps = new ArrayList<AppItem>();
+              private final List<AppItem> allApps = new ArrayList<AppItem>();
+              private final Map<String, List<ShowItem>> showsMap = new HashMap<String, List<ShowItem>>();
+              private final List<ShowItem> watchNext = new ArrayList<ShowItem>();
+              private final List<File> walls = new ArrayList<File>();
+              private final List<StandbyItem> standbyAll = new ArrayList<StandbyItem>();
+              private final List<StandbyItem> standbyList = new ArrayList<StandbyItem>();
+
+              private Runnable pendingBg;
+              private final Runnable idleTask = new Runnable() { @Override public void run() { enterStandby(); } };
+              private final Runnable ambientTask = new Runnable() { @Override public void run() { if (standbyActive) nextStandby(1); } };
+              private final Runnable hintFadeTask = new Runnable() {
+                  @Override public void run() { if (standbyHint != null) standbyHint.animate().alpha(0.25f).setDuration(800).start(); }
+              };
+              private final Runnable wallTask = new Runnable() {
+                  @Override public void run() {
+                      if (!standbyActive && !walls.isEmpty() && hoveredApp != null) {
+                          List<ShowItem> s = getShows(hoveredApp);
+                          if (s.isEmpty() || !s.get(0).hasImg()) {
+                              wallIdx = (wallIdx + 1) % walls.size();
+                              File f = walls.get(wallIdx);
+                              swapBg("w:" + f.getAbsolutePath(), f.getAbsolutePath(), null, hoveredApp.accent);
+                          }
+                      }
+                      ui.postDelayed(this, 22000);
+                  }
+              };
+
+              static class AppItem { String key, label, pkg; int accent, dark; }
+              static class ShowItem {
+                  String title, sub, badge, local, url, intentUri, pkg;
+                  int accent; boolean cw;
+                  boolean hasImg() { return (local != null && new File(local).exists()) || (url != null && url.startsWith("http")); }
+              }
+              static class StandbyItem {
+                  String title, category, source; int color; boolean isVideo;
+                  StandbyItem(String t, String c, String s, int col, boolean v) { title = t; category = c; source = s; color = col; isVideo = v; }
+              }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  DisplayMetrics dm = getResources().getDisplayMetrics();
+                  d = dm.density; sw = dm.widthPixels; sh = dm.heightPixels;
+                  int kb = (int) (Runtime.getRuntime().maxMemory() / 1024);
+                  cache = new LruCache<String, Bitmap>(Math.max(8192, kb / 5)) {
+                      @Override protected int sizeOf(String k, Bitmap v) { return v.getByteCount() / 1024; }
+                  };
+                  buildUI();
+                  loadAll();
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (dockRow != null) for (int i = 0; i < dockRow.getChildCount(); i++) dockRow.getChildAt(i).setAlpha(1f);
+                  io.execute(new Runnable() {
+                      @Override public void run() {
+                          loadWatchNext();
+                          scanStandby();
+                          ui.post(new Runnable() {
+                              @Override public void run() { if (hoveredApp != null) renderShows(hoveredApp, false); }
+                          });
+                      }
+                  });
+                  resetIdle();
+                  ui.removeCallbacks(wallTask); ui.postDelayed(wallTask, 22000);
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  ui.removeCallbacks(idleTask); ui.removeCallbacks(wallTask); ui.removeCallbacks(ambientTask);
+                  if (standbyActive) exitStandby(); else releasePlayer();
+              }
+
+              @Override protected void onDestroy() { super.onDestroy(); releasePlayer(); }
+
+              @Override public void onBackPressed() {
+                  if (standbyActive) exitStandby();
+                  else if (drawerOverlay.getVisibility() == View.VISIBLE) closeDrawer();
+              }
+
+              @Override public boolean dispatchKeyEvent(KeyEvent e) {
+                  int c = e.getKeyCode();
+                  boolean isVol = (c == KeyEvent.KEYCODE_VOLUME_UP || c == KeyEvent.KEYCODE_VOLUME_DOWN || c == KeyEvent.KEYCODE_VOLUME_MUTE);
+                  if (standbyActive) {
+                      if (isVol) return super.dispatchKeyEvent(e);
+                      if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                          if (c == KeyEvent.KEYCODE_DPAD_RIGHT) { nextStandby(1); return true; }
+                          if (c == KeyEvent.KEYCODE_DPAD_LEFT) { nextStandby(-1); return true; }
+                          if (c == KeyEvent.KEYCODE_DPAD_UP) { toggleStandbyMute(); return true; }
+                          if (c == KeyEvent.KEYCODE_DPAD_DOWN) { cycleStandbyCategory(); return true; }
+                          ignoreKeyUp = true; exitStandby(); return true;
+                      }
+                      return true;
+                  }
+                  if (ignoreKeyUp && e.getAction() == KeyEvent.ACTION_UP) { ignoreKeyUp = false; return true; }
+                  if (e.getAction() == KeyEvent.ACTION_DOWN) resetIdle();
+                  return super.dispatchKeyEvent(e);
+              }
+
+              private void resetIdle() {
+                  ui.removeCallbacks(idleTask);
+                  if (!standbyActive) ui.postDelayed(idleTask, IDLE_MS);
+              }
+
+              private int dp(float v) { return Math.round(v * d); }
+
+              private GradientDrawable pillBg(int fill, int stroke, float rad) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill); g.setStroke(dp(1), stroke); g.setCornerRadius(rad);
+                  return g;
+              }
+
+              private void buildUI() {
+                  root = new FrameLayout(this);
+                  root.setBackgroundColor(0xFF07090F);
+                  root.setClipChildren(false); root.setClipToPadding(false);
+
+                  bgBack = new ImageView(this); bgBack.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  bgFront = new ImageView(this); bgFront.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  root.addView(bgBack, new FrameLayout.LayoutParams(-1, -1));
+                  root.addView(bgFront, new FrameLayout.LayoutParams(-1, -1));
+
+                  View scrim = new View(this) {
+                      final Paint pv = new Paint(Paint.ANTI_ALIAS_FLAG), ph = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+                          pv.setShader(new LinearGradient(0, 0, 0, h, new int[]{0x6607090F, 0x1807090F, 0xB807090F, 0xF207090F},
+                                  new float[]{0f, 0.3f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+                          ph.setShader(new LinearGradient(0, 0, w * 0.65f, 0, new int[]{0xCC07090F, 0x6607090F, 0x0007090F},
+                                  new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+                      }
+                      @Override protected void onDraw(Canvas c) { c.drawRect(0, 0, getWidth(), getHeight(), pv); c.drawRect(0, 0, getWidth(), getHeight(), ph); }
+                  };
+                  root.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setClipChildren(false); col.setClipToPadding(false);
+                  col.setPadding(Math.round(sw * 0.042f), Math.round(sh * 0.04f), Math.round(sw * 0.042f), Math.round(sh * 0.035f));
+
+                  // Top bar
+                  LinearLayout top = new LinearLayout(this);
+                  top.setGravity(Gravity.CENTER_VERTICAL); top.setClipChildren(false);
+                  LinearLayout clkBox = new LinearLayout(this); clkBox.setOrientation(LinearLayout.VERTICAL);
+                  TextClock clk = new TextClock(this);
+                  clk.setFormat12Hour("h:mm"); clk.setFormat24Hour("HH:mm");
+                  clk.setTextColor(Color.WHITE); clk.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.052f);
+                  clk.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+                  clk.setShadowLayer(dp(6), 0, dp(2), 0xAA000000);
+                  clkBox.addView(clk);
+                  TextClock dt = new TextClock(this);
+                  dt.setFormat12Hour("EEEE, MMMM d"); dt.setFormat24Hour("EEEE, MMMM d");
+                  dt.setTextColor(0xB8FFFFFF); dt.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.019f);
+                  clkBox.addView(dt);
+                  top.addView(clkBox, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                  LinearLayout pills = new LinearLayout(this); pills.setClipChildren(false);
+                  pills.addView(makePill("Standby", new View.OnClickListener() { @Override public void onClick(View v) { enterStandby(); } }));
+                  pills.addView(makePill("Apps", new View.OnClickListener() { @Override public void onClick(View v) { openDrawer(); } }));
+                  pills.addView(makePill("Vol −", new View.OnClickListener() { @Override public void onClick(View v) { adjVol(false); } }));
+                  pills.addView(makePill("Vol +", new View.OnClickListener() { @Override public void onClick(View v) { adjVol(true); } }));
+                  pills.addView(makePill("Wi-Fi", new View.OnClickListener() { @Override public void onClick(View v) { openSet(Settings.ACTION_WIFI_SETTINGS); } }));
+                  pills.addView(makePill("Settings", new View.OnClickListener() { @Override public void onClick(View v) { openSet(Settings.ACTION_SETTINGS); } }));
+                  top.addView(pills);
+                  col.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+                  // Hero showcase
+                  LinearLayout hero = new LinearLayout(this);
+                  hero.setOrientation(LinearLayout.VERTICAL); hero.setGravity(Gravity.BOTTOM);
+                  hero.setPadding(0, dp(6), 0, dp(10));
+                  heroBadge = new TextView(this);
+                  heroBadge.setTextColor(0xEEFFFFFF); heroBadge.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.017f);
+                  heroBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD)); heroBadge.setLetterSpacing(0.14f);
+                  heroBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                  heroBadge.setBackground(pillBg(0x40FFFFFF, 0x45FFFFFF, dp(99)));
+                  LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2); blp.bottomMargin = dp(6);
+                  hero.addView(heroBadge, blp);
+
+                  heroTitle = new TextView(this);
+                  heroTitle.setTextColor(Color.WHITE); heroTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.062f);
+                  heroTitle.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                  heroTitle.setSingleLine(true); heroTitle.setEllipsize(TextUtils.TruncateAt.END);
+                  heroTitle.setShadowLayer(dp(12), 0, dp(3), 0xCC000000);
+                  hero.addView(heroTitle);
+
+                  heroSub = new TextView(this);
+                  heroSub.setTextColor(0xCCFFFFFF); heroSub.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.021f);
+                  heroSub.setSingleLine(true); heroSub.setEllipsize(TextUtils.TruncateAt.END);
+                  hero.addView(heroSub);
+                  col.addView(hero, new LinearLayout.LayoutParams(Math.round(sw * 0.62f), 0, 1f));
+
+                  // Shows row
+                  showsLbl = new TextView(this);
+                  showsLbl.setTextColor(0x99FFFFFF); showsLbl.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.017f);
+                  showsLbl.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD)); showsLbl.setLetterSpacing(0.12f);
+                  showsLbl.setPadding(dp(2), 0, 0, dp(6));
+                  col.addView(showsLbl);
+
+                  HorizontalScrollView sScroll = new HorizontalScrollView(this);
+                  sScroll.setHorizontalScrollBarEnabled(false); sScroll.setClipChildren(false); sScroll.setClipToPadding(false);
+                  sScroll.setPadding(dp(4), dp(8), dp(4), dp(12));
+                  showsRow = new LinearLayout(this); showsRow.setClipChildren(false); showsRow.setClipToPadding(false);
+                  sScroll.addView(showsRow);
+                  col.addView(sScroll, new LinearLayout.LayoutParams(-1, -2));
+
+                  // Floating 3D dock
+                  HorizontalScrollView dScroll = new HorizontalScrollView(this);
+                  dScroll.setHorizontalScrollBarEnabled(false); dScroll.setClipChildren(false); dScroll.setClipToPadding(false);
+                  dScroll.setPadding(dp(6), dp(12), dp(6), dp(12));
+                  dockRow = new LinearLayout(this); dockRow.setGravity(Gravity.CENTER_VERTICAL);
+                  dockRow.setClipChildren(false); dockRow.setClipToPadding(false);
+                  dScroll.addView(dockRow);
+                  col.addView(dScroll, new LinearLayout.LayoutParams(-1, -2));
+                  root.addView(col, new FrameLayout.LayoutParams(-1, -1));
+
+                  // Toast pill
+                  toastView = new TextView(this);
+                  toastView.setTextColor(Color.WHITE); toastView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.021f);
+                  toastView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  toastView.setPadding(dp(18), dp(9), dp(18), dp(9));
+                  toastView.setBackground(pillBg(0xD9111827, 0x55FFFFFF, dp(99)));
+                  toastView.setAlpha(0f); toastView.setVisibility(View.GONE);
+                  FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                  tlp.topMargin = Math.round(sh * 0.045f);
+                  root.addView(toastView, tlp);
+
+                  // Drawer overlay
+                  drawerOverlay = new FrameLayout(this);
+                  drawerOverlay.setBackgroundColor(0xEE080B13); drawerOverlay.setVisibility(View.GONE); drawerOverlay.setClickable(true);
+                  root.addView(drawerOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+                  // Standby cinema overlay
+                  buildStandbyOverlay();
+                  root.addView(standbyOverlay, new FrameLayout.LayoutParams(-1, -1));
+                  setContentView(root);
+              }
+
+              private void buildStandbyOverlay() {
+                  standbyOverlay = new FrameLayout(this);
+                  standbyOverlay.setBackgroundColor(0xFF04060A);
+                  standbyOverlay.setVisibility(View.GONE);
+
+                  standbyBg = new ImageView(this);
+                  standbyBg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  standbyOverlay.addView(standbyBg, new FrameLayout.LayoutParams(-1, -1));
+
+                  standbyTexture = new TextureView(this);
+                  standbyTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                      @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                          standbySurface = new Surface(st);
+                          if (standbyActive && activeStandbyItem != null && activeStandbyItem.isVideo) startVideo(activeStandbyItem);
+                      }
+                      @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {}
+                      @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                          releasePlayer();
+                          if (standbySurface != null) { standbySurface.release(); standbySurface = null; }
+                          return true;
+                      }
+                      @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {}
+                  });
+                  standbyOverlay.addView(standbyTexture, new FrameLayout.LayoutParams(-1, -1));
+
+                  View vig = new View(this);
+                  vig.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                          new int[]{0x44000000, 0x00000000, 0xAA000000}));
+                  standbyOverlay.addView(vig, new FrameLayout.LayoutParams(-1, -1));
+
+                  // Bottom-left clock & title
+                  LinearLayout info = new LinearLayout(this);
+                  info.setOrientation(LinearLayout.VERTICAL);
+                  int pad = Math.round(sw * 0.048f);
+                  info.setPadding(pad, 0, pad, Math.round(sh * 0.055f));
+
+                  TextClock sClk = new TextClock(this);
+                  sClk.setFormat12Hour("h:mm"); sClk.setFormat24Hour("HH:mm");
+                  sClk.setTextColor(0xF2FFFFFF); sClk.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.11f);
+                  sClk.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+                  sClk.setShadowLayer(dp(14), 0, dp(4), 0xBB000000);
+                  info.addView(sClk);
+
+                  standbyCat = new TextView(this);
+                  standbyCat.setTextColor(0xDDFFFFFF); standbyCat.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.017f);
+                  standbyCat.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  standbyCat.setLetterSpacing(0.14f);
+                  standbyCat.setPadding(dp(10), dp(4), dp(10), dp(4));
+                  standbyCat.setBackground(pillBg(0x45000000, 0x50FFFFFF, dp(99)));
+                  LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2); clp.bottomMargin = dp(6);
+                  info.addView(standbyCat, clp);
+
+                  standbyTitle = new TextView(this);
+                  standbyTitle.setTextColor(Color.WHITE); standbyTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.030f);
+                  standbyTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  standbyTitle.setShadowLayer(dp(8), 0, dp(2), 0xCC000000);
+                  info.addView(standbyTitle);
+
+                  standbyHint = new TextView(this);
+                  standbyHint.setText("◀ ▶ Next   •   ▲ Sound   •   ▼ Category   •   BACK Wake");
+                  standbyHint.setTextColor(0xBBFFFFFF); standbyHint.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.016f);
+                  standbyHint.setPadding(0, dp(6), 0, 0);
+                  info.addView(standbyHint);
+
+                  standbyOverlay.addView(info, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+              }
+
+              private void enterStandby() {
+                  if (standbyActive) return;
+                  standbyActive = true;
+                  ui.removeCallbacks(idleTask);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  standbyOverlay.setAlpha(0f);
+                  standbyOverlay.setVisibility(View.VISIBLE);
+                  standbyOverlay.animate().alpha(1f).setDuration(450).start();
+                  filterStandby();
+                  playStandbyCurrent();
+              }
+
+              private void exitStandby() {
+                  if (!standbyActive) return;
+                  standbyActive = false;
+                  ui.removeCallbacks(ambientTask); ui.removeCallbacks(hintFadeTask);
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  releasePlayer();
+                  standbyOverlay.animate().alpha(0f).setDuration(260).withEndAction(new Runnable() {
+                      @Override public void run() { standbyOverlay.setVisibility(View.GONE); }
+                  }).start();
+                  resetIdle();
+              }
+
+              private void filterStandby() {
+                  standbyList.clear();
+                  String want = CATS[standbyCatIdx];
+                  for (StandbyItem s : standbyAll) {
+                      if ("All".equals(want) || want.equalsIgnoreCase(s.category)) standbyList.add(s);
+                  }
+                  if (standbyList.isEmpty()) standbyList.addAll(standbyAll);
+              }
+
+              private void nextStandby(int delta) {
+                  if (standbyList.isEmpty()) return;
+                  standbyIdx = (standbyIdx + delta + standbyList.size()) % standbyList.size();
+                  playStandbyCurrent();
+              }
+
+              private void cycleStandbyCategory() {
+                  standbyCatIdx = (standbyCatIdx + 1) % CATS.length;
+                  standbyIdx = 0;
+                  filterStandby();
+                  playStandbyCurrent();
+              }
+
+              private void toggleStandbyMute() {
+                  standbyMuted = !standbyMuted;
+                  if (mp != null) {
+                      try { float v = standbyMuted ? 0f : 1f; mp.setVolume(v, v); } catch (Throwable ignored) {}
+                  }
+                  flashToast(standbyMuted ? "Standby Audio: Muted" : "Standby Audio: On");
+              }
+
+              private void playStandbyCurrent() {
+                  if (standbyList.isEmpty()) return;
+                  ui.removeCallbacks(ambientTask); ui.removeCallbacks(hintFadeTask);
+                  final StandbyItem item = standbyList.get(standbyIdx % standbyList.size());
+                  activeStandbyItem = item;
+                  standbyCat.setText(CATS[standbyCatIdx].toUpperCase(Locale.US) + "  •  " + item.category.toUpperCase(Locale.US));
+                  standbyTitle.setText(item.title);
+                  standbyHint.animate().cancel(); standbyHint.setAlpha(0.9f);
+                  ui.postDelayed(hintFadeTask, 4500);
+
+                  if (item.isVideo) {
+                      standbyTexture.setVisibility(View.VISIBLE);
+                      standbyBg.setImageBitmap(renderBackdrop(item.color, 960, 540));
+                      if (standbySurface == null && standbyTexture.isAvailable()) {
+                          standbySurface = new Surface(standbyTexture.getSurfaceTexture());
+                      }
+                      if (standbySurface != null) startVideo(item);
+                  } else {
+                      releasePlayer();
+                      standbyTexture.setVisibility(View.INVISIBLE);
+                      showAmbientSlide(item);
+                  }
+              }
+
+              private void startVideo(final StandbyItem item) {
+                  releasePlayer();
+                  if (standbySurface == null) return;
+                  try {
+                      mp = new MediaPlayer();
+                      mp.setSurface(standbySurface);
+                      mp.setDataSource(item.source);
+                      mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                          @Override public void onPrepared(MediaPlayer p) {
+                              if (!standbyActive) { releasePlayer(); return; }
+                              float v = standbyMuted ? 0f : 1f; p.setVolume(v, v);
+                              applyVideoCrop(p.getVideoWidth(), p.getVideoHeight());
+                              standbyTexture.setAlpha(0f);
+                              standbyTexture.animate().alpha(1f).setDuration(420).start();
+                              p.start();
+                          }
+                      });
+                      mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                          @Override public void onCompletion(MediaPlayer p) { if (standbyActive) nextStandby(1); }
+                      });
+                      mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                          @Override public boolean onError(MediaPlayer p, int w, int e) {
+                              releasePlayer(); standbyTexture.setVisibility(View.INVISIBLE); showAmbientSlide(item); return true;
+                          }
+                      });
+                      mp.prepareAsync();
+                  } catch (Throwable t) {
+                      releasePlayer(); standbyTexture.setVisibility(View.INVISIBLE); showAmbientSlide(item);
+                  }
+              }
+
+              private void applyVideoCrop(int vw, int vh) {
+                  if (vw <= 0 || vh <= 0 || sw <= 0 || sh <= 0) return;
+                  float vr = (float) vw / vh, sr = (float) sw / sh;
+                  float sx = (vr > sr) ? (vr / sr) : 1f, sy = (vr > sr) ? 1f : (sr / vr);
+                  Matrix m = new Matrix(); m.setScale(sx, sy, sw * 0.5f, sh * 0.5f);
+                  standbyTexture.setTransform(m);
+              }
+
+              private void showAmbientSlide(final StandbyItem item) {
+                  io.execute(new Runnable() {
+                      @Override public void run() {
+                          Bitmap b = null;
+                          if (item.source != null && !item.isVideo) {
+                              b = item.source.startsWith("http") ? downloadBmp(item.source, 1920, 1080) : decodeBmp(item.source, 1920, 1080);
+                          }
+                          if (b == null) b = renderBackdrop(item.color, 1280, 720);
+                          final Bitmap out = b;
+                          ui.post(new Runnable() {
+                              @Override public void run() {
+                                  if (!standbyActive) return;
+                                  standbyBg.animate().cancel();
+                                  standbyBg.setAlpha(0f); standbyBg.setScaleX(1.02f); standbyBg.setScaleY(1.02f);
+                                  standbyBg.setImageBitmap(out);
+                                  standbyBg.animate().alpha(1f).setDuration(600).start();
+                                  standbyBg.animate().scaleX(1.13f).scaleY(1.13f).setDuration(12000)
+                                          .setInterpolator(new LinearInterpolator()).start();
+                                  ui.removeCallbacks(ambientTask);
+                                  ui.postDelayed(ambientTask, 12000);
+                              }
+                          });
+                      }
+                  });
+              }
+
+              private void releasePlayer() {
+                  if (mp != null) {
+                      try { mp.stop(); } catch (Throwable ignored) {}
+                      try { mp.release(); } catch (Throwable ignored) {}
+                      mp = null;
+                  }
+              }
+
+              private TextView makePill(String label, View.OnClickListener click) {
+                  final TextView tv = new TextView(this);
+                  tv.setText(label); tv.setTextColor(0xDDFFFFFF);
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.018f);
+                  tv.setPadding(dp(13), dp(7), dp(13), dp(7));
+                  tv.setFocusable(true); tv.setClickable(true);
+                  final GradientDrawable nBg = pillBg(0x28FFFFFF, 0x35FFFFFF, dp(99));
+                  final GradientDrawable fBg = pillBg(0xEEFFFFFF, Color.WHITE, dp(99));
+                  tv.setBackground(nBg);
+                  tv.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                      @Override public void onFocusChange(View v, boolean f) {
+                          tv.setBackground(f ? fBg : nBg);
+                          tv.setTextColor(f ? 0xFF0B0F1A : 0xDDFFFFFF);
+                          v.animate().scaleX(f ? 1.09f : 1f).scaleY(f ? 1.09f : 1f).translationZ(f ? dp(10) : 0f)
+                                  .setDuration(160).setInterpolator(new OvershootInterpolator(1.2f)).start();
+                      }
+                  });
+                  tv.setOnClickListener(click);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.leftMargin = dp(8);
+                  tv.setLayoutParams(lp);
+                  return tv;
+              }
+
+              private void adjVol(boolean up) {
+                  try {
+                      AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                      if (am != null) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, up ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                          flashToast("Volume  " + am.getStreamVolume(AudioManager.STREAM_MUSIC) + " / " + am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private void flashToast(String s) {
+                  toastView.setText(s); toastView.setVisibility(View.VISIBLE); toastView.animate().cancel();
+                  toastView.animate().alpha(1f).setDuration(140).withEndAction(new Runnable() {
+                      @Override public void run() {
+                          toastView.animate().alpha(0f).setStartDelay(1200).setDuration(300).withEndAction(new Runnable() {
+                              @Override public void run() { toastView.setVisibility(View.GONE); }
+                          }).start();
+                      }
+                  }).start();
+              }
+
+              private void openSet(String act) {
+                  try { startActivity(new Intent(act).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                  catch (Throwable t) { try { startActivity(new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Throwable ignored) {} }
+              }
+
+              private void loadAll() {
+                  io.execute(new Runnable() {
+                      @Override public void run() {
+                          scanWalls(); loadApps(); loadShows(); loadWatchNext(); scanStandby();
+                          ui.post(new Runnable() {
+                              @Override public void run() {
+                                  buildDock();
+                                  if (dockRow.getChildCount() > 0) dockRow.getChildAt(0).requestFocus();
+                              }
+                          });
+                      }
+                  });
+              }
+
+              private void scanWalls() {
+                  walls.clear();
+                  File dir = new File(WALLS);
+                  if (dir.isDirectory()) {
+                      File[] fs = dir.listFiles();
+                      if (fs != null) for (File f : fs) if (isImgFile(f)) walls.add(f);
+                  }
+              }
+
+              private boolean isImgFile(File f) {
+                  String n = f.getName().toLowerCase(Locale.US);
+                  return f.isFile() && (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp"));
+              }
+
+              private boolean isVidFile(File f) {
+                  String n = f.getName().toLowerCase(Locale.US);
+                  return f.isFile() && (n.endsWith(".mp4") || n.endsWith(".webm") || n.endsWith(".mkv") || n.endsWith(".m4v"));
+              }
+
+              private String niceTitle(String fn) {
+                  int dot = fn.lastIndexOf('.');
+                  String base = dot > 0 ? fn.substring(0, dot) : fn;
+                  return base.replace('_', ' ').replace('-', ' ').trim();
+              }
+
+              private String inferCat(String hint) {
+                  String s = hint.toLowerCase(Locale.US);
+                  if (s.contains("anime") || s.contains("jojo") || s.contains("solo") || s.contains("spider")) return "Anime";
+                  if (s.contains("movie") || s.contains("film") || s.contains("cinema") || s.contains("mentalist")) return "Movies";
+                  if (s.contains("game") || s.contains("cyber") || s.contains("ps5") || s.contains("assassin")) return "Games";
+                  return "Scenery";
+              }
+
+              private int catColor(String c) {
+                  if ("Anime".equalsIgnoreCase(c)) return 0xFFEC4899;
+                  if ("Movies".equalsIgnoreCase(c)) return 0xFFE50914;
+                  if ("Games".equalsIgnoreCase(c)) return 0xFF3B82F6;
+                  return 0xFF10B981;
+              }
+
+              private void scanStandby() {
+                  standbyAll.clear();
+                  File jf = new File(STANDBY_JSON);
+                  if (jf.isFile()) {
+                      try {
+                          JSONArray arr = new JSONArray(readText(jf));
+                          for (int i = 0; i < arr.length(); i++) {
+                              JSONObject o = arr.optJSONObject(i); if (o == null) continue;
+                              String src = o.optString("source", o.optString("url", ""));
+                              if (src.isEmpty()) continue;
+                              if (!src.startsWith("http") && !new File(src).exists()) {
+                                  File rel = new File(STANDBY, src);
+                                  if (rel.exists()) src = rel.getAbsolutePath();
+                              }
+                              String cat = o.optString("category", inferCat(src));
+                              String low = src.toLowerCase(Locale.US);
+                              boolean vid = o.optBoolean("video", low.contains(".mp4") || low.contains(".webm") || low.contains(".mkv") || low.contains(".m4v"));
+                              standbyAll.add(new StandbyItem(o.optString("title", niceTitle(new File(src).getName())), cat, src, catColor(cat), vid));
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  File rootDir = new File(STANDBY);
+                  if (rootDir.isDirectory()) scanStandbyDir(rootDir, null);
+                  if (standbyAll.isEmpty()) {
+                      for (File w : walls) standbyAll.add(new StandbyItem(niceTitle(w.getName()), inferCat(w.getName()), w.getAbsolutePath(), catColor(inferCat(w.getName())), false));
+                      File sDir = new File(SHOWS);
+                      if (sDir.isDirectory()) {
+                          File[] fs = sDir.listFiles();
+                          if (fs != null) for (File f : fs) if (isImgFile(f)) standbyAll.add(new StandbyItem(niceTitle(f.getName()), "Movies", f.getAbsolutePath(), 0xFFE50914, false));
+                      }
+                      standbyAll.add(new StandbyItem("Neon Horizon  •  Add .mp4 to /TVLauncher/standby/anime", "Anime", null, 0xFFEC4899, false));
+                      standbyAll.add(new StandbyItem("Cinema Noir  •  Add .mp4 to /TVLauncher/standby/movies", "Movies", null, 0xFFE50914, false));
+                      standbyAll.add(new StandbyItem("Cyber Arena  •  Add .mp4 to /TVLauncher/standby/games", "Games", null, 0xFF3B82F6, false));
+                      standbyAll.add(new StandbyItem("Midnight Aurora  •  Add .mp4 to /TVLauncher/standby/scenery", "Scenery", null, 0xFF10B981, false));
+                  }
+              }
+
+              private void scanStandbyDir(File dir, String forcedCat) {
+                  File[] fs = dir.listFiles(); if (fs == null) return;
+                  for (File f : fs) {
+                      if (f.isDirectory() && forcedCat == null) {
+                          scanStandbyDir(f, inferCat(f.getName()));
+                      } else if (isVidFile(f)) {
+                          String cat = forcedCat != null ? forcedCat : inferCat(f.getName());
+                          standbyAll.add(new StandbyItem(niceTitle(f.getName()), cat, f.getAbsolutePath(), catColor(cat), true));
+                      } else if (isImgFile(f)) {
+                          String cat = forcedCat != null ? forcedCat : inferCat(f.getName());
+                          standbyAll.add(new StandbyItem(niceTitle(f.getName()), cat, f.getAbsolutePath(), catColor(cat), false));
+                      }
+                  }
+              }
+
+              private void loadApps() {
+                  dockApps.clear(); allApps.clear();
+                  PackageManager pm = getPackageManager();
+                  Map<String, AppItem> map = new LinkedHashMap<String, AppItem>();
+                  Intent[] qs = {new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER),
+                                 new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)};
+                  for (Intent q : qs) {
+                      List<ResolveInfo> ris = pm.queryIntentActivities(q, 0);
+                      if (ris == null) continue;
+                      for (ResolveInfo ri : ris) {
+                          String pkg = ri.activityInfo.packageName;
+                          if (pkg.equals(getPackageName()) || pkg.equals("com.custom.glasstv") || pkg.equals("io.cleanyourtv.ui") || map.containsKey(pkg)) continue;
+                          AppItem a = new AppItem(); a.pkg = pkg;
+                          CharSequence l = ri.loadLabel(pm); a.label = l != null ? l.toString() : pkg;
+                          styleApp(a); map.put(pkg, a);
+                      }
+                  }
+                  allApps.addAll(map.values());
+                  Collections.sort(allApps, new Comparator<AppItem>() {
+                      @Override public int compare(AppItem a, AppItem b) { return a.label.compareToIgnoreCase(b.label); }
+                  });
+                  String[][] pref = {
+                      {"com.google.android.youtube.tv", "com.liskovsoft.smarttubetv.beta", "com.google.android.youtube"},
+                      {"com.netflix.ninja", "com.netflix.mediaclient"},
+                      {"in.startv.hotstar"},
+                      {"com.amazon.amazonvideo.livingroom", "com.amazon.avod.thirdpartyclient"},
+                      {"com.spotify.tv.android", "com.spotify.music"},
+                      {"com.apple.atve.androidtv.appletv", "com.jio.media.stb.ondemand", "com.sonyliv"}
+                  };
+                  for (String[] g : pref) for (String p : g) if (map.containsKey(p)) { dockApps.add(map.get(p)); break; }
+                  for (AppItem a : allApps) {
+                      if (dockApps.size() >= 6) break;
+                      if (!dockApps.contains(a) && !a.pkg.contains("settings") && !a.pkg.contains("oxygenplay")) dockApps.add(a);
+                  }
+              }
+
+              private void styleApp(AppItem a) {
+                  String p = a.pkg.toLowerCase(Locale.US);
+                  if (p.contains("youtube") || p.contains("smarttube")) { a.key = "youtube"; a.accent = 0xFFFF2E2E; a.dark = 0xFF1D0B0E; }
+                  else if (p.contains("netflix")) { a.key = "netflix"; a.accent = 0xFFE50914; a.dark = 0xFF1C080B; }
+                  else if (p.contains("hotstar")) { a.key = "hotstar"; a.accent = 0xFF3B82F6; a.dark = 0xFF0B1633; }
+                  else if (p.contains("amazon") || p.contains("prime")) { a.key = "prime"; a.accent = 0xFF00A8E1; a.dark = 0xFF081B29; }
+                  else if (p.contains("spotify")) { a.key = "spotify"; a.accent = 0xFF1DB954; a.dark = 0xFF091E13; }
+                  else { a.key = p.replace('.', '_'); a.accent = 0xFF8B5CF6; a.dark = 0xFF131826; }
+              }
+
+              private String findImg(String dir, String... names) {
+                  String[] exts = {".jpg", ".jpeg", ".png", ".webp"};
+                  for (String n : names) {
+                      if (n == null || n.isEmpty()) continue;
+                      File f0 = new File(dir, n); if (f0.isFile()) return f0.getAbsolutePath();
+                      for (String e : exts) { File f = new File(dir, n + e); if (f.isFile()) return f.getAbsolutePath(); }
+                  }
+                  return null;
+              }
+
+              private void loadShows() {
+                  showsMap.clear();
+                  addDefShow("netflix", "The Mentalist", "Crime  •  Mystery  •  Watch on Netflix", "NETFLIX  •  FEATURED",
+                          findImg(SHOWS, "netflix", "mentalist", "the_mentalist"), 0xFFE50914, "com.netflix.ninja");
+                  addDefShow("hotstar", "Mr. & Mrs. Office", "Comedy  •  Series  •  Watch on JioHotstar", "JIOHOTSTAR  •  FEATURED",
+                          findImg(SHOWS, "hotstar", "office", "mr_and_mrs_office"), 0xFF3B82F6, "in.startv.hotstar");
+                  addDefShow("youtube", "YouTube", "Subscriptions  •  4K Videos  •  Trending", "YOUTUBE  •  VIDEOS",
+                          findImg(SHOWS, "youtube"), 0xFFFF2E2E, "com.google.android.youtube.tv");
+                  addDefShow("prime", "Prime Video", "Originals  •  Cinema  •  Continue Watching", "PRIME VIDEO  •  FEATURED",
+                          findImg(SHOWS, "prime"), 0xFF00A8E1, "com.amazon.amazonvideo.livingroom");
+                  addDefShow("spotify", "Spotify", "Soundtracks  •  Playlists  •  Daily Mix", "SPOTIFY  •  MUSIC",
+                          findImg(SHOWS, "spotify"), 0xFF1DB954, "com.spotify.tv.android");
+
+                  File jf = new File(SHOWS_JSON);
+                  if (jf.isFile()) {
+                      try {
+                          JSONObject rootObj = new JSONObject(readText(jf));
+                          JSONArray ks = rootObj.names();
+                          if (ks != null) for (int i = 0; i < ks.length(); i++) {
+                              String k = ks.getString(i).toLowerCase(Locale.US);
+                              JSONArray arr = rootObj.optJSONArray(ks.getString(i));
+                              if (arr == null || arr.length() == 0) continue;
+                              List<ShowItem> list = new ArrayList<ShowItem>();
+                              for (int j = 0; j < arr.length(); j++) {
+                                  JSONObject o = arr.optJSONObject(j); if (o == null) continue;
+                                  ShowItem s = new ShowItem();
+                                  s.title = o.optString("title", "Featured");
+                                  s.sub = o.optString("subtitle", "Press OK to watch");
+                                  s.badge = o.optString("badge", k.toUpperCase(Locale.US) + "  •  SHOW");
+                                  String img = o.optString("image", "");
+                                  if (img.startsWith("http")) s.url = img;
+                                  else if (!img.isEmpty()) s.local = new File(img).isFile() ? img : findImg(SHOWS, img);
+                                  if (s.local == null && s.url == null) s.local = findImg(SHOWS, k);
+                                  s.accent = k.equals("netflix") ? 0xFFE50914 : k.equals("hotstar") ? 0xFF3B82F6 : 0xFF8B5CF6;
+                                  list.add(s);
+                              }
+                              if (!list.isEmpty()) showsMap.put(k, list);
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+              }
+
+              private void addDefShow(String k, String t, String sub, String b, String loc, int col, String pkg) {
+                  List<ShowItem> l = showsMap.get(k);
+                  if (l == null) { l = new ArrayList<ShowItem>(); showsMap.put(k, l); }
+                  ShowItem s = new ShowItem(); s.title = t; s.sub = sub; s.badge = b; s.local = loc; s.accent = col; s.pkg = pkg;
+                  l.add(s);
+              }
+
+              private void loadWatchNext() {
+                  watchNext.clear(); Cursor c = null;
+                  try {
+                      c = getContentResolver().query(Uri.parse("content://android.media.tv/watch_next_program"),
+                              new String[]{"title", "package_name", "poster_art_uri", "intent_uri", "short_description"}, null, null, null);
+                      if (c != null) while (c.moveToNext()) {
+                          String t = c.getString(0); if (t == null || t.trim().isEmpty()) continue;
+                          ShowItem s = new ShowItem();
+                          s.title = t.trim(); s.pkg = c.getString(1); s.url = c.getString(2); s.intentUri = c.getString(3);
+                          String dsc = c.getString(4); s.sub = (dsc != null && !dsc.trim().isEmpty()) ? dsc.trim() : "Resume watching";
+                          s.badge = "CONTINUE WATCHING"; s.cw = true; s.accent = 0xFF38BDF8;
+                          watchNext.add(s);
+                      }
+                  } catch (Throwable ignored) {} finally { if (c != null) try { c.close(); } catch (Throwable ignored) {} }
+              }
+
+              private List<ShowItem> getShows(AppItem a) {
+                  List<ShowItem> out = new ArrayList<ShowItem>();
+                  for (ShowItem w : watchNext) if (a.pkg.equalsIgnoreCase(w.pkg)) { w.accent = a.accent; out.add(w); }
+                  List<ShowItem> cfg = showsMap.get(a.key);
+                  if (cfg != null) for (ShowItem s : cfg) { if (s.pkg == null) s.pkg = a.pkg; out.add(s); }
+                  if (out.isEmpty()) {
+                      ShowItem s = new ShowItem(); s.title = a.label; s.sub = "Press OK to launch " + a.label;
+                      s.badge = a.label.toUpperCase(Locale.US); s.local = findImg(SHOWS, a.key); s.accent = a.accent; s.pkg = a.pkg;
+                      out.add(s);
+                  }
+                  return out;
+              }
+
+              private void buildDock() {
+                  dockRow.removeAllViews();
+                  int slots = Math.max(6, Math.min(dockApps.size(), 7));
+                  int gap = dp(14), w = Math.min(dp(168), (Math.round(sw * 0.90f) - gap * (slots - 1)) / slots), h = Math.round(w * 0.60f);
+                  for (int i = 0; i < dockApps.size(); i++) dockRow.addView(makeAppCard(dockApps.get(i), i, w, h, gap));
+              }
+
+              private View makeAppCard(final AppItem app, final int idx, final int w, final int h, int gap) {
+                  final FrameLayout card = new FrameLayout(this);
+                  card.setFocusable(true); card.setClickable(true); card.setCameraDistance(6500f * d); card.setClipToOutline(true);
+                  final float rad = dp(16);
+                  card.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), rad); }
+                  });
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h); if (idx > 0) lp.leftMargin = gap;
+                  card.setLayoutParams(lp);
+
+                  ImageView art = new ImageView(this); art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  card.addView(art, new FrameLayout.LayoutParams(-1, -1));
+                  String custom = findImg(ICONS, app.key, app.pkg);
+                  if (custom != null) loadBmpAsync("i:" + custom, custom, null, w * 2, h * 2, art);
+                  else art.setImageBitmap(renderTile(app, w * 2, h * 2));
+
+                  final View sheen = new View(this);
+                  sheen.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0x00FFFFFF, 0x44FFFFFF, 0x00FFFFFF}));
+                  sheen.setRotation(18f); sheen.setTranslationX(-w * 1.4f);
+                  card.addView(sheen, new FrameLayout.LayoutParams((int) (w * 0.6f), (int) (h * 1.8f)));
+
+                  final View border = new View(this);
+                  final GradientDrawable nb = pillBg(0, 0x30FFFFFF, rad), fb = pillBg(0, Color.WHITE, rad);
+                  fb.setStroke(dp(2.5f), Color.WHITE);
+                  border.setBackground(nb); card.addView(border, new FrameLayout.LayoutParams(-1, -1));
+
+                  card.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                      @Override public void onFocusChange(View v, boolean f) {
+                          border.setBackground(f ? fb : nb); v.animate().cancel();
+                          if (f) {
+                              float dir = (idx >= lastIdx) ? -1f : 1f; lastIdx = idx;
+                              v.setRotationY(dir * 9f);
+                              v.animate().scaleX(1.13f).scaleY(1.13f).translationY(-dp(8)).translationZ(dp(22))
+                                      .rotationX(5.5f).rotationY(dir * 2.5f).setDuration(220)
+                                      .setInterpolator(new OvershootInterpolator(1.25f)).start();
+                              sheen.animate().cancel(); sheen.setTranslationX(-w * 1.2f);
+                              sheen.animate().translationX(w * 1.4f).setDuration(420).setInterpolator(new DecelerateInterpolator()).start();
+                              hoveredApp = app; renderShows(app, true);
+                          } else {
+                              v.animate().scaleX(1f).scaleY(1f).translationY(0f).translationZ(0f).rotationX(0f).rotationY(0f)
+                                      .setDuration(170).setInterpolator(new DecelerateInterpolator()).start();
+                          }
+                      }
+                  });
+                  card.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { animLaunch(v, app.pkg, null); } });
+                  return card;
+              }
+
+              private void renderShows(AppItem app, boolean updHero) {
+                  List<ShowItem> list = getShows(app);
+                  showsLbl.setText(list.get(0).cw ? "CONTINUE WATCHING  •  " + app.label.toUpperCase(Locale.US)
+                          : "SHOWS ON " + app.label.toUpperCase(Locale.US));
+                  showsRow.removeAllViews();
+                  int w = Math.min(dp(196), Math.round(sw * 0.175f)), h = Math.round(w * 0.56f), gap = dp(12);
+                  for (int i = 0; i < list.size(); i++) showsRow.addView(makeShowCard(list.get(i), i, w, h, gap));
+                  if (updHero && !list.isEmpty()) setHero(list.get(0));
+              }
+
+              private View makeShowCard(final ShowItem s, int idx, int w, int h, int gap) {
+                  final FrameLayout card = new FrameLayout(this);
+                  card.setFocusable(true); card.setClickable(true); card.setCameraDistance(6500f * d); card.setClipToOutline(true);
+                  final float rad = dp(13);
+                  card.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), rad); }
+                  });
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h); if (idx > 0) lp.leftMargin = gap;
+                  card.setLayoutParams(lp);
+
+                  ImageView iv = new ImageView(this); iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  card.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+                  if (s.hasImg()) loadBmpAsync("c:" + (s.local != null ? s.local : s.url), s.local, s.url, w * 2, h * 2, iv);
+                  else iv.setImageBitmap(renderBackdrop(s.accent, w * 2, h * 2));
+
+                  View g = new View(this);
+                  g.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0, 0xCC060911}));
+                  card.addView(g, new FrameLayout.LayoutParams(-1, -1));
+
+                  TextView t = new TextView(this); t.setText(s.title); t.setTextColor(Color.WHITE);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.019f); t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); t.setPadding(dp(10), dp(6), dp(10), dp(8));
+                  card.addView(t, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
+                  final View b = new View(this);
+                  final GradientDrawable nb = pillBg(0, 0x33FFFFFF, rad), fb = pillBg(0, Color.WHITE, rad);
+                  fb.setStroke(dp(2.5f), Color.WHITE);
+                  b.setBackground(nb); card.addView(b, new FrameLayout.LayoutParams(-1, -1));
+
+                  card.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                      @Override public void onFocusChange(View v, boolean f) {
+                          b.setBackground(f ? fb : nb); v.animate().cancel();
+                          v.animate().scaleX(f ? 1.10f : 1f).scaleY(f ? 1.10f : 1f).translationY(f ? -dp(6) : 0f)
+                                  .translationZ(f ? dp(18) : 0f).rotationX(f ? 4.5f : 0f).setDuration(190)
+                                  .setInterpolator(f ? new OvershootInterpolator(1.2f) : new DecelerateInterpolator()).start();
+                          if (f) setHero(s);
+                      }
+                  });
+                  card.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { animLaunch(v, s.pkg, s.intentUri); } });
+                  return card;
+              }
+
+              private void setHero(final ShowItem s) {
+                  if (pendingBg != null) ui.removeCallbacks(pendingBg);
+                  pendingBg = new Runnable() {
+                      @Override public void run() {
+                          heroBadge.setText(s.badge != null ? s.badge : "FEATURED");
+                          heroBadge.setBackground(pillBg((s.accent & 0x00FFFFFF) | 0x45000000, (s.accent & 0x00FFFFFF) | 0xAA000000, dp(99)));
+                          if (!s.title.equals(heroTitle.getText().toString())) {
+                              heroTitle.setAlpha(0f); heroTitle.setTranslationY(dp(10)); heroTitle.setText(s.title);
+                              heroTitle.animate().alpha(1f).translationY(0f).setDuration(230).start();
+                              heroSub.setAlpha(0f); heroSub.setText(s.sub != null ? s.sub : "");
+                              heroSub.animate().alpha(1f).setDuration(260).start();
+                          }
+                          String loc = s.local, u = s.url;
+                          if (loc == null && u == null && !walls.isEmpty()) loc = walls.get(wallIdx % walls.size()).getAbsolutePath();
+                          swapBg("bg:" + (loc != null ? loc : (u != null ? u : s.title + s.accent)), loc, u, s.accent);
+                      }
+                  };
+                  ui.postDelayed(pendingBg, 100);
+              }
+
+              private void swapBg(final String k, final String loc, final String u, final int col) {
+                  if (k.equals(bgKey)) return; bgKey = k;
+                  Bitmap cached = cache.get(k); if (cached != null) { crossfade(cached); return; }
+                  io.execute(new Runnable() {
+                      @Override public void run() {
+                          Bitmap b = loc != null ? decodeBmp(loc, 1920, 1080) : null;
+                          if (b == null && u != null) b = downloadBmp(u, 1920, 1080);
+                          if (b == null) b = renderBackdrop(col, 1280, 720);
+                          if (b != null) {
+                              cache.put(k, b); final Bitmap out = b;
+                              ui.post(new Runnable() { @Override public void run() { if (k.equals(bgKey)) crossfade(out); } });
+                          }
+                      }
+                  });
+              }
+
+              private void crossfade(Bitmap next) {
+                  Drawable prev = bgFront.getDrawable(); if (prev != null) bgBack.setImageDrawable(prev);
+                  bgFront.animate().cancel(); bgFront.setAlpha(0f); bgFront.setScaleX(1.03f); bgFront.setScaleY(1.03f);
+                  bgFront.setImageBitmap(next);
+                  bgFront.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(440).setInterpolator(new DecelerateInterpolator()).start();
+              }
+
+              private void animLaunch(final View v, final String pkg, final String uri) {
+                  v.animate().cancel();
+                  v.animate().scaleX(0.92f).scaleY(0.92f).rotationX(-6f).setDuration(75).withEndAction(new Runnable() {
+                      @Override public void run() {
+                          v.animate().scaleX(1.24f).scaleY(1.24f).alpha(0.15f).rotationX(0f).setDuration(150).withEndAction(new Runnable() {
+                              @Override public void run() { launch(pkg, uri); }
+                          }).start();
+                      }
+                  }).start();
+              }
+
+              private void launch(String pkg, String uri) {
+                  if (uri != null && !uri.isEmpty()) {
+                      try { startActivity(Intent.parseUri(uri, Intent.URI_INTENT_SCHEME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return; }
+                      catch (Throwable ignored) {}
+                  }
+                  if (pkg == null) return;
+                  try {
+                      PackageManager pm = getPackageManager();
+                      Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
+                      if (i == null) i = pm.getLaunchIntentForPackage(pkg);
+                      if (i != null) startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Throwable ignored) {}
+              }
+
+              private Bitmap renderTile(AppItem a, int w, int h) {
+                  Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(bmp); Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setShader(new LinearGradient(0, 0, w, h, a.dark, 0xFF0B0F1A, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  p.setShader(new RadialGradient(w * 0.25f, h * 0.2f, w * 0.85f, (a.accent & 0x00FFFFFF) | 0x55000000, 0, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  p.setShader(new LinearGradient(0, 0, 0, h * 0.45f, 0x22FFFFFF, 0, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h * 0.45f, p);
+
+                  Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG); txt.setTextAlign(Paint.Align.CENTER); txt.setColor(Color.WHITE);
+                  txt.setShadowLayer(w * 0.03f, 0, h * 0.03f, 0x88000000);
+                  if ("netflix".equals(a.key)) {
+                      txt.setColor(0xFFE50914); txt.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                      txt.setTextSize(h * 0.36f); txt.setLetterSpacing(0.08f); c.drawText("NETFLIX", w * 0.5f, h * 0.62f, txt);
+                  } else if ("youtube".equals(a.key)) {
+                      float pw = h * 0.42f, ph = h * 0.29f, px = w * 0.20f, py = (h - ph) * 0.5f;
+                      Paint rp = new Paint(Paint.ANTI_ALIAS_FLAG); rp.setColor(0xFFFF1E1E);
+                      c.drawRoundRect(new RectF(px, py, px + pw, py + ph), ph * 0.26f, ph * 0.26f, rp);
+                      Path tri = new Path(); float cx = px + pw * 0.52f, cy = py + ph * 0.5f, tr = ph * 0.24f;
+                      tri.moveTo(cx - tr * 0.6f, cy - tr); tri.lineTo(cx + tr, cy); tri.lineTo(cx - tr * 0.6f, cy + tr); tri.close();
+                      rp.setColor(Color.WHITE); c.drawPath(tri, rp);
+                      txt.setTextAlign(Paint.Align.LEFT); txt.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                      txt.setTextSize(h * 0.26f); c.drawText("YouTube", px + pw + w * 0.045f, h * 0.59f, txt);
+                  } else if ("hotstar".equals(a.key)) {
+                      txt.setTypeface(Typeface.create("sans-serif", Typeface.BOLD)); txt.setTextSize(h * 0.27f);
+                      c.drawText("JioHotstar", w * 0.5f, h * 0.59f, txt);
+                  } else if ("prime".equals(a.key)) {
+                      txt.setTypeface(Typeface.create("sans-serif", Typeface.BOLD)); txt.setTextSize(h * 0.26f);
+                      c.drawText("prime video", w * 0.5f, h * 0.55f, txt);
+                      Paint sm = new Paint(Paint.ANTI_ALIAS_FLAG); sm.setStyle(Paint.Style.STROKE); sm.setStrokeWidth(h * 0.038f);
+                      sm.setStrokeCap(Paint.Cap.ROUND); sm.setColor(0xFF00A8E1);
+                      c.drawArc(new RectF(w * 0.3f, h * 0.42f, w * 0.7f, h * 0.74f), 25f, 130f, false, sm);
+                  } else if ("spotify".equals(a.key)) {
+                      txt.setColor(0xFF1DB954); txt.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                      txt.setTextSize(h * 0.28f); c.drawText("Spotify", w * 0.5f, h * 0.59f, txt);
+                  } else {
+                      try {
+                          PackageManager pm = getPackageManager();
+                          Drawable bn = pm.getApplicationBanner(a.pkg);
+                          if (bn != null) { bn.setBounds(0, 0, w, h); bn.draw(c); return bmp; }
+                          Drawable ic = pm.getApplicationIcon(a.pkg);
+                          int s = (int) (h * 0.56f); ic.setBounds((w - s) / 2, (h - s) / 2, (w + s) / 2, (h + s) / 2); ic.draw(c);
+                      } catch (Throwable e) { txt.setTextSize(h * 0.24f); c.drawText(a.label, w * 0.5f, h * 0.58f, txt); }
+                  }
+                  return bmp;
+              }
+
+              private Bitmap renderBackdrop(int accent, int w, int h) {
+                  Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(bmp); Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setShader(new LinearGradient(0, 0, w, h, 0xFF0A0E1A, 0xFF05070D, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  p.setShader(new RadialGradient(w * 0.78f, h * 0.26f, w * 0.58f, (accent & 0x00FFFFFF) | 0x66000000, 0, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  p.setShader(new RadialGradient(w * 0.25f, h * 0.75f, w * 0.50f, (accent & 0x00FFFFFF) | 0x28000000, 0, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, p);
+                  return bmp;
+              }
+
+              private void openDrawer() {
+                  drawerOverlay.removeAllViews();
+                  LinearLayout wrap = new LinearLayout(this); wrap.setOrientation(LinearLayout.VERTICAL);
+                  wrap.setPadding(Math.round(sw * 0.05f), Math.round(sh * 0.05f), Math.round(sw * 0.05f), Math.round(sh * 0.05f));
+                  TextView hd = new TextView(this); hd.setText("All Apps  (Press Back to close)"); hd.setTextColor(Color.WHITE);
+                  hd.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.032f); hd.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  hd.setPadding(0, 0, 0, dp(16)); wrap.addView(hd);
+
+                  ScrollView sv = new ScrollView(this); GridLayout grid = new GridLayout(this); grid.setColumnCount(5);
+                  int gap = dp(14), w = (Math.round(sw * 0.90f) - gap * 4) / 5, h = Math.round(w * 0.60f);
+                  View first = null;
+                  for (int i = 0; i < allApps.size(); i++) {
+                      final AppItem a = allApps.get(i);
+                      FrameLayout tile = new FrameLayout(this); tile.setFocusable(true); tile.setClickable(true); tile.setClipToOutline(true);
+                      final float rad = dp(14);
+                      tile.setOutlineProvider(new ViewOutlineProvider() {
+                          @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), rad); }
+                      });
+                      ImageView iv = new ImageView(this); iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                      iv.setImageBitmap(renderTile(a, w * 2, h * 2)); tile.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+                      TextView lbl = new TextView(this); lbl.setText(a.label); lbl.setTextColor(Color.WHITE);
+                      lbl.setTextSize(TypedValue.COMPLEX_UNIT_PX, sh * 0.017f); lbl.setSingleLine(true); lbl.setEllipsize(TextUtils.TruncateAt.END);
+                      lbl.setPadding(dp(8), dp(4), dp(8), dp(6)); lbl.setBackgroundColor(0x8807090F);
+                      tile.addView(lbl, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+                      final View b = new View(this); final GradientDrawable nb = pillBg(0, 0x33FFFFFF, rad), fb = pillBg(0, Color.WHITE, rad);
+                      fb.setStroke(dp(2.5f), Color.WHITE); b.setBackground(nb); tile.addView(b);
+                      tile.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                          @Override public void onFocusChange(View v, boolean f) {
+                              b.setBackground(f ? fb : nb); v.animate().scaleX(f ? 1.08f : 1f).scaleY(f ? 1.08f : 1f).setDuration(150).start();
+                          }
+                      });
+                      tile.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { closeDrawer(); launch(a.pkg, null); } });
+                      GridLayout.LayoutParams glp = new GridLayout.LayoutParams(); glp.width = w; glp.height = h;
+                      glp.setMargins(0, 0, (i % 5 == 4) ? 0 : gap, gap);
+                      grid.addView(tile, glp); if (first == null) first = tile;
+                  }
+                  sv.addView(grid); wrap.addView(sv, new LinearLayout.LayoutParams(-1, -1));
+                  drawerOverlay.addView(wrap); drawerOverlay.setAlpha(0f); drawerOverlay.setVisibility(View.VISIBLE);
+                  drawerOverlay.animate().alpha(1f).setDuration(180).start();
+                  if (first != null) first.requestFocus();
+              }
+
+              private void closeDrawer() {
+                  drawerOverlay.animate().alpha(0f).setDuration(150).withEndAction(new Runnable() {
+                      @Override public void run() {
+                          drawerOverlay.setVisibility(View.GONE);
+                          if (dockRow.getChildCount() > 0) dockRow.getChildAt(Math.min(lastIdx, dockRow.getChildCount() - 1)).requestFocus();
+                      }
+                  }).start();
+              }
+
+              private void loadBmpAsync(final String k, final String loc, final String u, final int rw, final int rh, final ImageView iv) {
+                  Bitmap c = cache.get(k); if (c != null) { iv.setImageBitmap(c); return; }
+                  iv.setTag(k);
+                  io.execute(new Runnable() {
+                      @Override public void run() {
+                          Bitmap b = loc != null ? decodeBmp(loc, rw, rh) : null;
+                          if (b == null && u != null) b = downloadBmp(u, rw, rh);
+                          if (b != null) {
+                              cache.put(k, b); final Bitmap out = b;
+                              ui.post(new Runnable() { @Override public void run() { if (k.equals(iv.getTag())) iv.setImageBitmap(out); } });
+                          }
+                      }
+                  });
+              }
+
+              private Bitmap decodeBmp(String path, int rw, int rh) {
+                  try {
+                      BitmapFactory.Options o = new BitmapFactory.Options(); o.inJustDecodeBounds = true; BitmapFactory.decodeFile(path, o);
+                      o.inSampleSize = sample(o.outWidth, o.outHeight, rw, rh); o.inJustDecodeBounds = false;
+                      return BitmapFactory.decodeFile(path, o);
+                  } catch (Throwable e) { return null; }
+              }
+
+              private Bitmap downloadBmp(String u, int rw, int rh) {
+                  HttpURLConnection cn = null;
+                  try {
+                      cn = (HttpURLConnection) new URL(u).openConnection();
+                      cn.setConnectTimeout(6000); cn.setReadTimeout(8000); cn.setInstanceFollowRedirects(true);
+                      cn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                      if (cn.getResponseCode() != 200) return null;
+                      byte[] data = readStream(cn.getInputStream());
+                      BitmapFactory.Options o = new BitmapFactory.Options(); o.inJustDecodeBounds = true;
+                      BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                      o.inSampleSize = sample(o.outWidth, o.outHeight, rw, rh); o.inJustDecodeBounds = false;
+                      return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                  } catch (Throwable e) { return null; } finally { if (cn != null) cn.disconnect(); }
+              }
+
+              private int sample(int w, int h, int rw, int rh) {
+                  int s = 1; while ((h / 2) / s >= rh && (w / 2) / s >= rw) s *= 2; return s;
+              }
+
+              private byte[] readStream(InputStream is) throws Exception {
+                  ByteArrayOutputStream b = new ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n;
+                  while ((n = is.read(buf)) != -1) b.write(buf, 0, n); is.close(); return b.toByteArray();
+              }
+
+              private String readText(File f) throws Exception { return new String(readStream(new FileInputStream(f)), "UTF-8"); }
+          }
+          EOF
+
+      - name: Compile and Sign GlassTV v2 APK
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          PL=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
+          mkdir -p build/gen build/classes build/dex
+
+          "$BT/aapt2" compile --dir app/res -o build/res.zip
+          "$BT/aapt2" link -o build/unaligned.apk -I "$PL/android.jar" \
+            --manifest app/AndroidManifest.xml --java build/gen build/res.zip --auto-add-overlay
+
+          javac -source 8 -target 8 -cp "$PL/android.jar" -d build/classes $(find app/src build/gen -name "*.java")
+          find build/classes -name '*.class' -print0 | xargs -0 "$BT/d8" --min-api 26 --lib "$PL/android.jar" --output build/dex
+
+          (cd build/dex && zip -u ../unaligned.apk classes.dex)
+          "$BT/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+          keytool -genkey -v -keystore glass.jks -storepass glasstv123 -keypass glasstv123 \
+            -alias glasskey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=GlassTV,O=GlassTV,C=IN"
+          "$BT/apksigner" sign --ks glass.jks --ks-pass pass:glasstv123 --key-pass pass:glasstv123 \
+            --out GlassTV-v2.apk build/aligned.apk
+          "$BT/apksigner" verify GlassTV-v2.apk
+
+      - name: Upload GlassTV v2 APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: GlassTV-v2.apk
+          archive: false
