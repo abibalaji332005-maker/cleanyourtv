@@ -1,4 +1,4 @@
-name: Build GlassTV v2 APK
+name: GlassTV v2 Standby
 
 on:
   workflow_dispatch:
