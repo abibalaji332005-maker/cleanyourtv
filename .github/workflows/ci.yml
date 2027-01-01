@@ -1453,4 +1453,286 @@ jobs:
                   c.drawRect(0, 0, w, h, p);
 
                   int c1 = (accent & 0x00FFFFFF) | 0x66000000;
-                  int c2 = (accent & 0x00FFFFFF) |
+                  int c2 = (accent & 0x00FFFFFF) |                  Paint r1 = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  r1.setShader(new RadialGradient(w * 0.78f, h * 0.26f, w * 0.58f,
+                          c1, 0x00000000, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, r1);
+
+                  Paint r2 = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  r2.setShader(new RadialGradient(w * 0.25f, h * 0.75f, w * 0.50f,
+                          c2, 0x00000000, Shader.TileMode.CLAMP));
+                  c.drawRect(0, 0, w, h, r2);
+                  return bmp;
+              }
+
+              private Bitmap renderAtmosphericShowCard(ShowItem show, int w, int h) {
+                  Bitmap bmp = renderCinematicBackdrop(show.accentColor, w, h);
+                  Canvas c = new Canvas(bmp);
+                  Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  p.setColor(0x22FFFFFF);
+                  p.setTextSize(h * 0.52f);
+                  p.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+                  p.setTextAlign(Paint.Align.RIGHT);
+                  String initial = show.title.length() > 0 ? show.title.substring(0, 1).toUpperCase(Locale.US) : "G";
+                  c.drawText(initial, w * 0.92f, h * 0.60f, p);
+                  return bmp;
+              }
+
+              private void openAppDrawer() {
+                  drawerOverlay.removeAllViews();
+
+                  LinearLayout wrap = new LinearLayout(this);
+                  wrap.setOrientation(LinearLayout.VERTICAL);
+                  int pad = Math.round(screenW * 0.05f);
+                  wrap.setPadding(pad, Math.round(screenH * 0.05f), pad, Math.round(screenH * 0.05f));
+
+                  TextView header = new TextView(this);
+                  header.setText("All Apps  (Press Back to close)");
+                  header.setTextColor(Color.WHITE);
+                  header.setTextSize(TypedValue.COMPLEX_UNIT_PX, screenH * 0.032f);
+                  header.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  header.setPadding(0, 0, 0, dp(16));
+                  wrap.addView(header);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setClipChildren(false);
+                  sv.setClipToPadding(false);
+
+                  GridLayout grid = new GridLayout(this);
+                  int cols = 5;
+                  grid.setColumnCount(cols);
+                  grid.setClipChildren(false);
+                  grid.setClipToPadding(false);
+
+                  int usableW = Math.round(screenW * 0.90f);
+                  int gap = dp(14);
+                  int tileW = (usableW - gap * (cols - 1)) / cols;
+                  int tileH = Math.round(tileW * 0.60f);
+
+                  View firstTile = null;
+                  for (int i = 0; i < allApps.size(); i++) {
+                      final AppItem app = allApps.get(i);
+                      final FrameLayout tile = new FrameLayout(this);
+                      tile.setFocusable(true);
+                      tile.setClickable(true);
+                      tile.setClipToOutline(true);
+                      final float rad = dp(14);
+                      tile.setOutlineProvider(new ViewOutlineProvider() {
+                          @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), rad); }
+                      });
+
+                      ImageView iv = new ImageView(this);
+                      iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                      iv.setImageBitmap(renderDarkBrandTile(app, tileW * 2, tileH * 2));
+                      tile.addView(iv, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                      TextView lbl = new TextView(this);
+                      lbl.setText(app.label);
+                      lbl.setTextColor(Color.WHITE);
+                      lbl.setTextSize(TypedValue.COMPLEX_UNIT_PX, screenH * 0.017f);
+                      lbl.setSingleLine(true);
+                      lbl.setEllipsize(TextUtils.TruncateAt.END);
+                      lbl.setPadding(dp(8), dp(4), dp(8), dp(6));
+                      lbl.setBackgroundColor(0x8807090F);
+                      tile.addView(lbl, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+                      final View b = new View(this);
+                      final GradientDrawable nb = new GradientDrawable();
+                      nb.setStroke(dp(1), 0x33FFFFFF);
+                      nb.setCornerRadius(rad);
+                      final GradientDrawable fb = new GradientDrawable();
+                      fb.setStroke(dp(2.5f), Color.WHITE);
+                      fb.setCornerRadius(rad);
+                      b.setBackground(nb);
+                      tile.addView(b);
+
+                      tile.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                          @Override public void onFocusChange(View v, boolean hasFocus) {
+                              b.setBackground(hasFocus ? fb : nb);
+                              v.animate().scaleX(hasFocus ? 1.08f : 1f).scaleY(hasFocus ? 1.08f : 1f)
+                                      .setDuration(160).start();
+                          }
+                      });
+                      tile.setOnClickListener(new View.OnClickListener() {
+                          @Override public void onClick(View v) {
+                              closeAppDrawer();
+                              launchTarget(app.pkg, null);
+                          }
+                      });
+
+                      GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+                      glp.width = tileW;
+                      glp.height = tileH;
+                      glp.setMargins(0, 0, (i % cols == cols - 1) ? 0 : gap, gap);
+                      grid.addView(tile, glp);
+                      if (firstTile == null) firstTile = tile;
+                  }
+
+                  sv.addView(grid);
+                  wrap.addView(sv, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  drawerOverlay.addView(wrap);
+
+                  drawerOverlay.setAlpha(0f);
+                  drawerOverlay.setVisibility(View.VISIBLE);
+                  drawerOverlay.animate().alpha(1f).setDuration(200).start();
+                  if (firstTile != null) firstTile.requestFocus();
+              }
+
+              private void closeAppDrawer() {
+                  drawerOverlay.animate().alpha(0f).setDuration(160).withEndAction(new Runnable() {
+                      @Override
+                      public void run() {
+                          drawerOverlay.setVisibility(View.GONE);
+                          if (dockRow.getChildCount() > 0) {
+                              int idx = Math.min(lastDockIdx, dockRow.getChildCount() - 1);
+                              dockRow.getChildAt(idx).requestFocus();
+                          }
+                      }
+                  }).start();
+              }
+
+              private void loadBitmapAsync(final String key, final String localPath, final String url,
+                                           final int reqW, final int reqH, final ImageView target) {
+                  Bitmap cached = bmpCache.get(key);
+                  if (cached != null) {
+                      target.setImageBitmap(cached);
+                      return;
+                  }
+                  target.setTag(key);
+                  ioPool.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          Bitmap bmp = null;
+                          if (localPath != null) bmp = decodeSampledFile(localPath, reqW, reqH);
+                          if (bmp == null && url != null) bmp = downloadBitmap(url, reqW, reqH);
+                          if (bmp != null) {
+                              bmpCache.put(key, bmp);
+                              final Bitmap out = bmp;
+                              ui.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (key.equals(target.getTag())) {
+                                          target.setImageBitmap(out);
+                                      }
+                                  }
+                              });
+                          }
+                      }
+                  });
+              }
+
+              private Bitmap decodeSampledFile(String path, int reqW, int reqH) {
+                  try {
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inJustDecodeBounds = true;
+                      BitmapFactory.decodeFile(path, o);
+                      o.inSampleSize = calcSampleSize(o.outWidth, o.outHeight, reqW, reqH);
+                      o.inJustDecodeBounds = false;
+                      return BitmapFactory.decodeFile(path, o);
+                  } catch (Throwable e) {
+                      return null;
+                  }
+              }
+
+              private Bitmap downloadBitmap(String urlStr, int reqW, int reqH) {
+                  HttpURLConnection conn = null;
+                  try {
+                      URL u = new URL(urlStr);
+                      conn = (HttpURLConnection) u.openConnection();
+                      conn.setConnectTimeout(6000);
+                      conn.setReadTimeout(8000);
+                      conn.setInstanceFollowRedirects(true);
+                      conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                      if (conn.getResponseCode() != 200) return null;
+                      InputStream is = conn.getInputStream();
+                      ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                      is.close();
+                      byte[] data = baos.toByteArray();
+
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inJustDecodeBounds = true;
+                      BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                      o.inSampleSize = calcSampleSize(o.outWidth, o.outHeight, reqW, reqH);
+                      o.inJustDecodeBounds = false;
+                      return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                  } catch (Throwable e) {
+                      return null;
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+              }
+
+              private int calcSampleSize(int w, int h, int reqW, int reqH) {
+                  int s = 1;
+                  if (h > reqH || w > reqW) {
+                      int halfH = h / 2;
+                      int halfW = w / 2;
+                      while ((halfH / s) >= reqH && (halfW / s) >= reqW) s *= 2;
+                  }
+                  return s;
+              }
+
+              private String readTextFile(File f) throws Exception {
+                  FileInputStream fis = new FileInputStream(f);
+                  ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
+                  fis.close();
+                  return baos.toString("UTF-8");
+              }
+          }
+          EOF
+
+      - name: Compile and Sign GlassTV v2 APK
+        run: |
+          set -e
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS=$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM=$(ls -d "$SDK_DIR"/platforms/android-* | sort -V | tail -n 1)
+          echo "Using BUILD_TOOLS=$BUILD_TOOLS"
+          echo "Using PLATFORM=$PLATFORM"
+
+          mkdir -p build/gen build/classes build/dex
+
+          "$BUILD_TOOLS/aapt2" compile --dir app/res -o build/res.zip
+          "$BUILD_TOOLS/aapt2" link -o build/unaligned.apk \
+            -I "$PLATFORM/android.jar" \
+            --manifest app/AndroidManifest.xml \
+            --java build/gen \
+            build/res.zip \
+            --auto-add-overlay
+
+          javac -source 8 -target 8 -cp "$PLATFORM/android.jar" -d build/classes \
+            $(find app/src build/gen -name "*.java")
+
+          find build/classes -name '*.class' -print0 | xargs -0 \
+            "$BUILD_TOOLS/d8" --min-api 26 --lib "$PLATFORM/android.jar" --output build/dex
+
+          (cd build/dex && zip -u ../unaligned.apk classes.dex)
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+
+          keytool -genkey -v -keystore glass.jks \
+            -storepass glasstv123 -keypass glasstv123 \
+            -alias glasskey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=GlassTV, OU=Dev, O=GlassTV, L=Chennai, S=TN, C=IN"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks glass.jks --ks-pass pass:glasstv123 --key-pass pass:glasstv123 \
+            --out GlassTV-v2.apk build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify GlassTV-v2.apk
+          ls -lh GlassTV-v2.apk
+
+      - name: Upload GlassTV v2 APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: GlassTV-v2.apk
+          archive: false
+
